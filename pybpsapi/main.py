@@ -1,118 +1,183 @@
 import pickle
 import warnings
-try:
-    import mysql.connector as mysql_connector
-except Exception:
-    mysql_connector = None
-try:
-    import requests
-except Exception:
-    requests = None
+import httpx
 import sqlite3
 import os
+from bs4 import BeautifulSoup
 
 _min_category_id = 23
 
 class API:
     """Methods which communicate with the API"""
 
-    def __init__(self, url="https://bpsapi.rajtech.me/"):
-        if requests is None:
-            raise ImportError("requests is required to use API class")
-        self.url = url
-        self.list = self.list_
+    def __init__(self):
+        self.base_url = "https://www.bpsdoha.com"
+        self.api_url = self.base_url + "/api"
+        self.category_list = []
+        pass
 
-        json = requests.get(self.url + "categories").json()
-        if json['http_status'] == 200:
-            self.categories = json['data']
-        else:
-            raise ConnectionError("Invalid API Response. API says there are no categories.")
+
+    def _build_search_params(self, page: int, size: int, category: int | str = None, query: str = None) -> dict | None:
+        if not 6 <= size <= 48:
+            warnings.warn("Parameter size is not between (inclusive) 6 and 48.")
+        params = {
+            "page": page,
+            "size": size,  # 6 to 36
+        }
+
+        # If a specific category is mentioned, and it isn't "All categories"
+        if category is not None and category != "All categories":
+            if type(category) is str:
+                params['category'] = self._get_category_id(category)
+            else:
+                params['category'] = category
+
+        # If a specific query is included
+        if query is not None:
+            if len(query) > 200:
+                warnings.warn("Parameter query is too long (max 200). It likely will be truncated by the server.")
+            params['q'] = query
+
+        return params
+
+    def _validate_circular_response(self, response) -> bool:
+        """
+        Validate the API response for /api/circulars from the server
+        """
+        if response.status_code != 200:
+            return False
+
+        return True
+
+
+
+    def _get_category_id(self, category: str | int) -> int | None:
+        if type(category) is int:
+            return category
+
+        manual_mapping = {
+            "general": "Academic Year 2026-27",
+            "exam": "Exam Time Table & Syllabus 2026-27",
+            "ptm": "PTM 2026-27"
+        }
+
+        categories = self.categories()
+        # TODO improve this
+        # Create a list of {"category name": int_category_id}
+        category_list_inversed = {}
+        for category_id, category_name in categories.items():
+            category_list_inversed[category_name] = category_id
+
+        for key, value in manual_mapping.items():
+            category_list_inversed[key] = category_list_inversed[value]
+
+        return category_list_inversed.get(category)
+
+
+
+
+    def categories(self):
+        res = httpx.get(f"{self.base_url}/circular-categories?limit=99999")
+        return_dict = res.json()
+        self.category_list = return_dict['docs']
+
+        return return_dict
 
     # /latest endpoint
-    def latest(self, category: str | int) -> dict | None:
-        """The `/latest` endpoint returns the latest circular from a particular category"""
+    def latest(self, category: str | int = None) -> dict | None:
+        res = httpx.get(f"{self.api_url}/circulars")
 
-        if type(category) is str:
-            if category.isdigit():
-                try:
-                    category = int(category)
-                except ValueError:
-                    warnings.warn(f"Category id: {category} is digit, but cannot be converted to int. "
-                                  f"It will be treated as a category name.")
+        if not self._validate_circular_response(res):
+            warnings.warn("Invalid API response")
+            return
 
-        # A category id or category name can be passed in
-        if type(category) is int:
-            if not _min_category_id <= category:
-                raise ValueError("Invalid category Number")
+
+        resp_json = res.json().get("docs")
+
+        # If we have a required category listed, we need to search for it manually
+        # and find the first available result and stop there
+        # If no result is found (no circulars), return None
+        if category is not None:
+            category_id = self._get_category_id(category)
+
+            # Find the first circular of this category ID
+            # The Category ID is at circular[category][id]
+            for circular in resp_json:
+                if int(circular.get("category").get("id")) == int(category_id):
+                    return circular
+            else:
+                return None
         else:
-            # Check with the API's category list
-            if category not in self.categories:
-                raise ValueError("Invalid category Name")
 
-        request = requests.get(f"{self.url}latest/{category}")
-        json = request.json()
+            return res.json().get("docs")[0]
 
-        if json.get("data") is None or json.get("http_status") is None:
-            raise ConnectionError("Invalid API Response, it doesn't contain either 'data' or 'http_code'")
-
-        return json['data']
 
     # /list endpoint
-    def list_(self, category: str | int, amount: int = None) -> list | None:
-        """The `/list` endpoint returns a list of circulars from a particular category"""
-        if type(category) is int:
-            if not _min_category_id <= category:
-                raise ValueError("Invalid category Number")
+    def list_(self, category: str | int = None, amount: int = None) -> list | None:
+        resp = httpx.get(f"{self.api_url}/circulars", params={"limit": 999999})
+        resp_json = resp.json()
 
-        else:
-            if category not in self.categories:
-                raise ValueError("Invalid category Name")
+        # If the server's response is bad, stop
+        if not self._validate_circular_response(resp_json):
+            return None
 
-        if type(amount) is int and amount < 1:
-            amount = None
+        # The list of circulars is available at resp['docs']
+        circular_list = resp_json['docs']
 
-        request = requests.get(f"{self.url}list/{category}")
-        json = request.json()
+        # FILTER: category | filter our circular list for only that category
+        if category is not None:
+            category_id = self._get_category_id(category)
 
-        if json.get("data") is None or json.get("http_status") is None:
-            raise ConnectionError("Invalid API Response, it doesn't contain either 'data' or 'http_code'")
+            # Items where circular['category']['id'] is equal to our target category ID
+            circular_list = [item for item in circular_list if item["category"]["id"] == category_id]
 
-        return json['data'][:amount]
+        # FILTER: amount (no. of circulars) | return only that amount if possible.
+        if amount is not None:
+            if amount > len(circular_list):
+                warnings.warn("Amount exceeds the number of available circulars. Returning all")
+
+            # Return the first amount elements, if circular_list is smaller than amount, return all
+            return circular_list[:min(amount, len(circular_list))]
+
+        # Base case: return all circulars
+        return circular_list
+
+
+
+
 
     # /search endpoint
-    def search(self, query: str | int, amount: int = 1) -> dict | None:
-        """The `/search` endpoint lets you search for a circular by its name or ID"""
-        if type(query) is str:
-            if query.isdigit() and len(query) == 4:
-                query = int(query)
-        elif type(query) is not int:
-            raise ValueError("Invalid Query. It isn't string")
+    def search(self, query: str | int, category: int | str = None, amount: int = 1) -> dict | None:
 
-        params = {'query': query, 'amount': amount}
+        params = {
+            "page": 1,
+            "size": amount,  # server respects only 6 to 36
+            "q": query
+        }
 
-        request = requests.get(self.url + "search", params=params)
-        json = request.json()
+        # If a specific category is mentioned, and it isn't "All categories"
+        if category is not None and category != "All categories":
+            params['category'] = self._get_category_id(category)
 
-        if json.get("data") is None or json.get("http_status") is None:
-            raise ConnectionError("Invalid API Response, it doesn't contain either 'data' or 'http_code'")
+        # If a specific query is included
+        if len(query) > 200:
+            warnings.warn("Parameter query is too long (max 200). It likely will be truncated by the server.")
 
-        return json['data']
+        resp = httpx.get(f"{self.api_url}/circulars", params=params)
+
+        if not self._validate_circular_response(resp):
+            return None
+
+        resp_json = resp.json()
+        if len(resp_json.get("docs")) == 0:
+            return None
+
+
 
     # /getpng endpoint
     def getpng(self, url: str) -> list | None:
-        """The `/getpng` endpoint lets you get the pngs from a circular"""
-        if type(url) is not str:
-            raise ValueError("Invalid URL. It isn't string.")
+        pass
 
-        params = {'url': url}
-
-        request = requests.get(self.url + "getpng", params=params)
-        json = request.json()
-
-        if json.get("data") is None or json.get("http_status") is None:
-            raise ConnectionError("Invalid API Response, it doesn't contain either 'data' or 'http_code'")
-
-        return json['data']
 
 
 class CircularChecker:
